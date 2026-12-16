@@ -1,0 +1,126 @@
+name: CurseForge Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'GitHub Release tag（例如 r277.9.9.31-forever）'
+        required: true
+        type: string
+      dry_run:
+        description: '只校验凭证并打印元数据，不上传'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cf-release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    runs-on: ubuntu-24.04
+    env:
+      CF_PROJECT_ID: '1879210'
+      # CurseForge 游戏版本 ID：1.60.1 / 1.60.2（WoW Forever (Classic+)，Interface 16001/16002）
+      CF_GAME_VERSIONS: '17053,17629'
+    steps:
+      - name: 校验 CF 凭证与项目权限
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CF_API_TOKEN:-}" ]; then
+            echo "::error::缺少仓库 Secret CF_API_KEY"
+            exit 1
+          fi
+          code=$(curl -sS -o probe.json -w '%{http_code}' --max-time 60 \
+            -X POST "https://wow.curseforge.com/api/projects/${CF_PROJECT_ID}/upload-file" \
+            -H "X-Api-Token: ${CF_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data '{}')
+          echo "upload-file 探针 -> HTTP ${code}: $(head -c 200 probe.json)"
+          if [ "$code" != "400" ]; then
+            echo "::error::CF 凭证或项目权限异常（预期 400 Missing field）"
+            exit 1
+          fi
+
+      - name: 下载 Release 附件
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir dist
+          ls -la dist
+          zip_file=$(find dist -maxdepth 1 -name '*.zip' | sort | head -n 1)
+          if [ -z "$zip_file" ]; then
+            echo "::error::Release $TAG 未找到 zip 附件"
+            exit 1
+          fi
+          echo "ZIP_FILE=$zip_file" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: 生成 CurseForge 元数据
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' > release_body.md
+          DISPLAY_NAME="${RELEASE_TAG#v}"
+          echo "DISPLAY_NAME=$DISPLAY_NAME" >> "$GITHUB_ENV"
+          DISPLAY_NAME="$DISPLAY_NAME" python3 - <<'PY'
+          import json, os
+          name = os.environ["DISPLAY_NAME"]
+          body = open("release_body.md", encoding="utf-8").read().strip()
+          meta = {
+              "displayName": name,
+              "changelog": body or name,
+              "changelogType": "markdown",
+              "releaseType": "release",
+              "gameVersions": [int(x) for x in os.environ["CF_GAME_VERSIONS"].split(",")],
+          }
+          with open("metadata.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, ensure_ascii=False)
+          preview = dict(meta)
+          preview["changelog"] = (meta["changelog"][:200] + " ...") if len(meta["changelog"]) > 200 else meta["changelog"]
+          print(json.dumps(preview, ensure_ascii=False, indent=2))
+          PY
+
+      - name: 上传到 CurseForge
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_KEY }}
+        run: |
+          set -euo pipefail
+          http=$(curl -sS --retry 3 --retry-delay 5 --max-time 600 \
+            -o cf_resp.json -w '%{http_code}' \
+            -X POST "https://wow.curseforge.com/api/projects/${CF_PROJECT_ID}/upload-file" \
+            -H "X-Api-Token: ${CF_API_TOKEN}" \
+            -H "Accept: application/json" \
+            -F "metadata=<metadata.json" \
+            -F "file=@${ZIP_FILE};type=application/zip")
+          echo "HTTP ${http}"
+          head -c 1000 cf_resp.json; echo
+          if [ "$http" != "200" ]; then
+            echo "::error::CurseForge 上传失败（HTTP ${http}）"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, os
+          d = json.load(open("cf_resp.json", encoding="utf-8"))
+          fid = d.get("id")
+          if not fid:
+              raise SystemExit(f"未返回 fileID: {d}")
+          print(f"::notice title=CurseForge::已上传 fileID={fid}")
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as f:
+                  f.write(f"### CurseForge 上传成功\n\n- 项目: {os.environ['CF_PROJECT_ID']}\n- 版本: {os.environ['DISPLAY_NAME']}\n- fileID: {fid}\n")
+          PY
