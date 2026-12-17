@@ -99,28 +99,33 @@ jobs:
           CF_API_TOKEN: ${{ secrets.CF_API_KEY }}
         run: |
           set -euo pipefail
-          http=$(curl -sS --retry 3 --retry-delay 5 --max-time 600 \
-            -o cf_resp.json -w '%{http_code}' \
-            -X POST "https://wow.curseforge.com/api/projects/${CF_PROJECT_ID}/upload-file" \
-            -H "X-Api-Token: ${CF_API_TOKEN}" \
-            -H "Accept: application/json" \
-            -F "metadata=<metadata.json" \
-            -F "file=@${ZIP_FILE};type=application/zip")
-          echo "HTTP ${http}"
-          head -c 1000 cf_resp.json; echo
-          if [ "$http" != "200" ]; then
-            echo "::error::CurseForge 上传失败（HTTP ${http}）"
-            exit 1
-          fi
-          python3 - <<'PY'
-          import json, os
-          d = json.load(open("cf_resp.json", encoding="utf-8"))
-          fid = d.get("id")
-          if not fid:
-              raise SystemExit(f"未返回 fileID: {d}")
-          print(f"::notice title=CurseForge::已上传 fileID={fid}")
-          summary = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary:
-              with open(summary, "a", encoding="utf-8") as f:
-                  f.write(f"### CurseForge 上传成功\n\n- 项目: {os.environ['CF_PROJECT_ID']}\n- 版本: {os.environ['DISPLAY_NAME']}\n- fileID: {fid}\n")
-          PY
+          node --version
+          node - <<'JS'
+          const fs = require('fs'), path = require('path');
+          (async () => {
+            const token = process.env.CF_API_TOKEN;
+            const pid = process.env.CF_PROJECT_ID;
+            const zipPath = process.env.ZIP_FILE;
+            console.log('uploading', zipPath, fs.statSync(zipPath).size, 'bytes');
+            const meta = fs.readFileSync('metadata.json', 'utf8');
+            const fd = new FormData();
+            fd.append('metadata', meta);
+            fd.append('file', new Blob([fs.readFileSync(zipPath)], { type: 'application/zip' }), path.basename(zipPath));
+            const url = `https://wow.curseforge.com/api/projects/${pid}/upload-file`;
+            const res = await fetch(url, { method: 'POST', headers: { 'X-Api-Token': token, 'Accept': 'application/json' }, body: fd });
+            const text = await res.text();
+            console.log('HTTP', res.status);
+            console.log(text.slice(0, 1000));
+            fs.writeFileSync('cf_resp.json', text);
+            if (res.status !== 200) {
+              console.error('::error::CurseForge 上传失败（HTTP ' + res.status + '）');
+              process.exit(1);
+            }
+            const d = JSON.parse(text);
+            const fid = d.id;
+            if (!fid) { console.error('未返回 fileID: ' + JSON.stringify(d)); process.exit(1); }
+            console.log(`::notice title=CurseForge::已上传 fileID=${fid}`);
+            const summary = process.env.GITHUB_STEP_SUMMARY;
+            if (summary) fs.appendFileSync(summary, `### CurseForge 上传成功\n\n- 项目: ${pid}\n- 版本: ${process.env.DISPLAY_NAME}\n- fileID: ${fid}\n`);
+          })().catch(e => { console.error(e); process.exit(1); });
+          JS
